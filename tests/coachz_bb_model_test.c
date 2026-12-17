@@ -9,6 +9,9 @@
 #include "coachz_bb_data.h"
 #include "coachz_bb_pdp.h"
 #include "coachz_bb_esim.h"
+#include "qcom_nas_plmn_name.h"
+#include "qcom_nas_ims_pref.h"
+#include "qcom_control_context.h"
 
 static int failures;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); failures++; } } while (0)
@@ -427,8 +430,8 @@ static void test_data(void)
     uint8_t tlvs[CBD_ACTIVATION_SIM_TLVS];
     const uint32_t t = cbd_activation_state(tlvs, CBD_ACTIVATION_TLVS, NULL, NULL);
     n = cbq_private_indication(CBD_BSP_ACTIVATION_REGISTER, CBD_SVC_BSP, 3, tlvs, t, out, sizeof out);
-    /* kActivated, service provisioned (0x4f = 2), slot one's card provisioned (0x50 = 2), both slots accepted (0x56, 0x57 = 1) */
-    const uint8_t act_ind[] = { 1, 32, 0, 0x80, 0xe2, 3, 4, 0, 0, 0x0c, 0xb0, 20, 0, 1, 1, 0, 0, 0x4f, 1, 0, 2, 0x50, 1, 0, 2,
+    /* kActivated, service provisioned (0x4f = 2), slot one's card provisioned (0x50 = 3), both slots accepted (0x56, 0x57 = 1) */
+    const uint8_t act_ind[] = { 1, 32, 0, 0x80, 0xe2, 3, 4, 0, 0, 0x0c, 0xb0, 20, 0, 1, 1, 0, 0, 0x4f, 1, 0, 2, 0x50, 1, 0, 3,
                                 0x56, 1, 0, 1, 0x57, 1, 0, 1 };
     CHECK(t == CBD_ACTIVATION_TLVS && n == sizeof act_ind && !memcmp(out, act_ind, sizeof act_ind));
     CHECK(!cbd_activation_state(tlvs, CBD_ACTIVATION_TLVS - 1, NULL, NULL));   /* no room: nothing to send */
@@ -821,6 +824,237 @@ static void test_esim_cache(void)
     if (!failures) printf("PASS esim read-only query cache\n");
 }
 
+static void test_dual_sim_and_guards(void)
+{
+    uint8_t tlvs[CBD_ACTIVATION_DUAL_TLVS];
+    uint8_t sdu[CBD_ACTIVATION_DUAL_TLVS + 16];
+    const uint8_t iccid0[CBD_ICCID_BYTES] = { 0x89, 0x86, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77 };
+    const uint8_t imsi0[CBD_IMSI_BYTES]   = { 0x46, 0x00, 0x01, 0x23, 0x45, 0x67, 0x89, 0x0f };
+    const uint8_t iccid1[CBD_ICCID_BYTES] = { 0x89, 0x86, 0x01, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33 };
+    const uint8_t imsi1[CBD_IMSI_BYTES]   = { 0x46, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x6f };
+    uint32_t len = 0;
+
+    /* Phase 1 (no SIM identity): activates baseband without 0x4f/0x50/0x51 */
+    uint32_t t = cbd_activation_state_dual(tlvs, sizeof tlvs, 0, NULL, NULL, 0, NULL, NULL, 0, 0);
+    CHECK(t == 28u);
+    sdu[0] = 4; cbd_wr16(sdu + 1, 0); cbd_wr16(sdu + 3, CBD_BSP_ACTIVATION_REGISTER); cbd_wr16(sdu + 5, t);
+    memcpy(sdu + 7, tlvs, t);
+    CHECK(cbd_find(sdu, 7 + t, 0x01, &len) && len == 1 && *cbd_find(sdu, 7 + t, 0x01, &len) == CBD_ACTIVATED);
+    CHECK(!cbd_find(sdu, 7 + t, 0x4f, &len));
+    CHECK(!cbd_find(sdu, 7 + t, 0x50, &len));
+    CHECK(!cbd_find(sdu, 7 + t, 0x51, &len));
+
+    /* Slot-2-only SIM: MUST emit 0x4f (2) and 0x51 (3), and MUST NOT emit 0x50 */
+    t = cbd_activation_state_dual(tlvs, sizeof tlvs, 0, NULL, NULL, 1, iccid1, imsi1, 0, 1);
+    CHECK(t > 28u);
+    cbd_wr16(sdu + 5, t);
+    memcpy(sdu + 7, tlvs, t);
+    const uint8_t *v4f = cbd_find(sdu, 7 + t, 0x4f, &len);
+    CHECK(v4f && len == 1 && *v4f == CBD_PROVISIONED);
+    CHECK(!cbd_find(sdu, 7 + t, 0x50, &len));
+    const uint8_t *v51 = cbd_find(sdu, 7 + t, 0x51, &len);
+    CHECK(v51 && len == 1 && *v51 == CBD_CARD_PROVISIONED);
+    const uint8_t *v46 = cbd_find(sdu, 7 + t, 0x46, &len);
+    CHECK(v46 && len == CBD_ICCID_BYTES && !memcmp(v46, iccid1, CBD_ICCID_BYTES));
+    const uint8_t *v47 = cbd_find(sdu, 7 + t, 0x47, &len);
+    CHECK(v47 && len == CBD_IMSI_BYTES && !memcmp(v47, imsi1, CBD_IMSI_BYTES));
+
+    /* Dual-SIM: emits 0x4f, 0x50, 0x51 and both slots' ICCID/IMSI */
+    t = cbd_activation_state_dual(tlvs, sizeof tlvs, 1, iccid0, imsi0, 1, iccid1, imsi1, 0, 1);
+    CHECK(t > 50u);
+    cbd_wr16(sdu + 5, t);
+    memcpy(sdu + 7, tlvs, t);
+    CHECK(cbd_find(sdu, 7 + t, 0x4f, &len) && *cbd_find(sdu, 7 + t, 0x4f, &len) == CBD_PROVISIONED);
+    CHECK(cbd_find(sdu, 7 + t, 0x50, &len) && *cbd_find(sdu, 7 + t, 0x50, &len) == CBD_CARD_PROVISIONED);
+    CHECK(cbd_find(sdu, 7 + t, 0x51, &len) && *cbd_find(sdu, 7 + t, 0x51, &len) == CBD_CARD_PROVISIONED);
+
+    /* UIM Read Transparent session slot detection */
+    uint8_t uim_s0[] = { 0, 1, 0, 0x20, 0, 5, 0, 1, 2, 0, 0, 0 };
+    uint8_t uim_s1[] = { 0, 2, 0, 0x20, 0, 5, 0, 1, 2, 0, 2, 0 };
+    uint8_t uim_bad[] = { 0, 3, 0, 0x20, 0, 5, 0, 1, 2, 0, 9, 0 };
+    CHECK(cbd_uim_read_slot(uim_s0, sizeof uim_s0) == 0);
+    CHECK(cbd_uim_read_slot(uim_s1, sizeof uim_s1) == 1);
+    CHECK(cbd_uim_read_slot(uim_bad, sizeof uim_bad) == -1);
+
+    /* WDA readback verification and cbd_format_ready */
+    struct cbd_setup st;
+    memset(&st, 0, sizeof st);
+    st.has_dpm = 1; st.has_wda = 1; st.verify_readback = 1;
+    uint32_t svc = 0, n = cbd_next(&st, sdu, sizeof sdu, &svc);
+    CHECK(svc == CBD_SVC_DPM && n > 0 && st.step == CBD_DPM);
+    uint8_t dpm_ok[] = { 2, 0, 0, 0x20, 0, 7, 0, 2, 4, 0, 0, 0, 0, 0 };
+    cbd_wr16(dpm_ok + 1, st.txn);
+    CHECK(cbd_answer(&st, CBD_SVC_DPM, dpm_ok, sizeof dpm_ok));
+    n = cbd_next(&st, sdu, sizeof sdu, &svc);
+    CHECK(svc == CBD_SVC_WDA && st.step == CBD_WDA && cbd_rd16(sdu + 3) == CBD_WDA_SET_DATA_FORMAT);
+    uint8_t wda_ok[] = { 2, 0, 0, 0x20, 0, 28, 0, 2, 4, 0, 0, 0, 0, 0,
+                         0x11, 4, 0, CBD_LLP_RAW_IP, 0, 0, 0,
+                         0x12, 4, 0, CBD_DAP_QMAPV4, 0, 0, 0,
+                         0x13, 4, 0, CBD_DAP_QMAPV4, 0, 0, 0 };
+    cbd_wr16(wda_ok + 1, st.txn);
+    CHECK(cbd_answer(&st, CBD_SVC_WDA, wda_ok, sizeof wda_ok));
+    n = cbd_next(&st, sdu, sizeof sdu, &svc);
+    CHECK(svc == CBD_SVC_WDA && st.step == CBD_WDA_READBACK && cbd_rd16(sdu + 3) == CBD_WDA_GET_DATA_FORMAT);
+    CHECK(!cbd_format_ready(&st));
+    uint8_t wda_get_ok[sizeof wda_ok];
+    memcpy(wda_get_ok, wda_ok, sizeof wda_ok);
+    cbd_wr16(wda_get_ok + 1, st.txn);
+    cbd_wr16(wda_get_ok + 3, CBD_WDA_GET_DATA_FORMAT);
+    CHECK(cbd_answer(&st, CBD_SVC_WDA, wda_get_ok, sizeof wda_get_ok) && st.get_verified && !st.get_error);
+    CHECK(!cbd_next(&st, sdu, sizeof sdu, &svc) && st.step == CBD_DONE);
+    CHECK(cbd_format_ready(&st));
+
+    /* Board request guard: DMS mode 4 blocked, mode 0 allowed; DPM close blocked; DPM open exact match */
+    const uint8_t dms_reset[] = { 0, 1, 0, 0x2e, 0, 4, 0, 1, 1, 0, 4 };
+    const uint8_t dms_online[] = { 0, 2, 0, 0x2e, 0, 4, 0, 1, 1, 0, 0 };
+    const uint8_t dpm_close[] = { 0, 3, 0, 0x21, 0, 0, 0 };
+    CHECK(!cbd_board_request_allowed(CBD_SVC_DMS, dms_reset, sizeof dms_reset));
+    CHECK(cbd_board_request_allowed(CBD_SVC_DMS, dms_online, sizeof dms_online));
+    CHECK(!cbd_board_request_allowed(CBD_SVC_DPM, dpm_close, sizeof dpm_close));
+    uint8_t dpm_req[64];
+    uint32_t dpm_len = cbd_dpm_open(dpm_req, sizeof dpm_req, 7);
+    CHECK(cbd_board_request_allowed(CBD_SVC_DPM, dpm_req, dpm_len));
+    dpm_req[dpm_len - 1] ^= 1;
+    CHECK(!cbd_board_request_allowed(CBD_SVC_DPM, dpm_req, dpm_len));
+
+    if (!failures) printf("PASS dual-sim activation, readback and board guards\n");
+}
+
+static void test_plmn_and_ims_and_control_context(void)
+{
+    /* PLMN extraction from NAS 0x004e (NR5G preferred over LTE) -> 0x0044 req -> 0x0040 opname ind */
+    uint8_t sysinfo[128] = { 4, 1, 0, 0x4e, 0, 0, 0 };
+    uint32_t w = 7;
+    const uint8_t srv_ok[3] = { 2, 2, 0 };
+    w += cbd_tlv(sysinfo + w, sizeof sysinfo - w, 0x14, srv_ok, 3);
+    uint8_t lte_info[26] = { 0 };
+    lte_info[19] = 1; memcpy(lte_info + 20, "310260", 6);
+    w += cbd_tlv(sysinfo + w, sizeof sysinfo - w, 0x19, lte_info, sizeof lte_info);
+    w += cbd_tlv(sysinfo + w, sizeof sysinfo - w, 0x4c, srv_ok, 3);
+    uint8_t nr_info[26] = { 0 };
+    nr_info[19] = 1; memcpy(nr_info + 20, "46000", 5); nr_info[25] = 0xffu;
+    w += cbd_tlv(sysinfo + w, sizeof sysinfo - w, 0x4d, nr_info, sizeof nr_info);
+    cbd_wr16(sysinfo + 5, w - 7);
+
+    uint16_t mcc = 0, mnc = 0; uint8_t pcs = 9;
+    CHECK(qcom_nas_extract_plmn(sysinfo, w, &mcc, &mnc, &pcs));
+    CHECK(mcc == 460 && mnc == 0 && pcs == 0);
+
+    uint8_t plmn_req[32];
+    const unsigned req_len = qcom_nas_build_plmn_name_req(0x1234, mcc, mnc, pcs, plmn_req, sizeof plmn_req);
+    CHECK(req_len == 26u && cbd_rd16(plmn_req + 3) == 0x0044u && cbd_rd16(plmn_req + 10) == 460u);
+
+    /* Build synthetic 0x0044 response with SPN "CMCC" + long name "China Mobile" + short "CMCC" */
+    uint8_t plmn_tlv[64];
+    unsigned pt = 0;
+    plmn_tlv[pt++] = 0; plmn_tlv[pt++] = 4; memcpy(plmn_tlv + pt, "CMCC", 4); pt += 4;
+    plmn_tlv[pt++] = 0; plmn_tlv[pt++] = 0; plmn_tlv[pt++] = 0; plmn_tlv[pt++] = 4; memcpy(plmn_tlv + pt, "CMCC", 4); pt += 4;
+    plmn_tlv[pt++] = 0; plmn_tlv[pt++] = 0; plmn_tlv[pt++] = 0; plmn_tlv[pt++] = 12; memcpy(plmn_tlv + pt, "China Mobile", 12); pt += 12;
+    uint8_t plmn_resp[128] = { 2, 0x34, 0x12, 0x44, 0, 0, 0 };
+    const uint8_t qmi_ok[4] = { 0, 0, 0, 0 };
+    uint32_t rw = 7;
+    rw += cbd_tlv(plmn_resp + rw, sizeof plmn_resp - rw, 0x02, qmi_ok, 4);
+    rw += cbd_tlv(plmn_resp + rw, sizeof plmn_resp - rw, 0x10, plmn_tlv, pt);
+    cbd_wr16(plmn_resp + 5, rw - 7);
+    uint8_t opname_ind[128];
+    QcomNasPlmnNameParts parts;
+    const unsigned olen = qcom_nas_build_opname_ind_from_plmn_resp(plmn_resp, rw, opname_ind, sizeof opname_ind, &parts);
+    CHECK(olen > 7u && opname_ind[0] == 4u && cbd_rd16(opname_ind + 3) == 0x0040u);
+    CHECK(parts.spn_len == 4u && parts.long_len == 12u && parts.short_len == 4u);
+    uint32_t len = 0;
+    CHECK(cbd_find(opname_ind, olen, 0x10, &len) && len == 6u);
+    CHECK(cbd_find(opname_ind, olen, 0x14, &len) && len == 22u);
+
+    /* AP-IMS helpers: VoPS sysinfo -> 0x0074, VoNR 0x010b, UAC 0x1007, 0x00a1 -> 0x00e4 */
+    struct XiguaNasImsPrefState ims;
+    memset(&ims, 0, sizeof ims);
+    const uint8_t vops_yes = 1u;
+    uint8_t vops_ind[128];
+    memcpy(vops_ind, sysinfo, w);
+    uint32_t vw = w;
+    vw += cbd_tlv(vops_ind + vw, sizeof vops_ind - vw, XIGUA_NAS_TLV_NR_VOPS_IND, &vops_yes, 1);
+    cbd_wr16(vops_ind + 5, vw - 7);
+    CHECK(xigua_nas_ims_pref_observe_sysinfo(&ims, vops_ind, vw) == 1);
+    CHECK(ims.valid && ims.radio_if == XIGUA_NAS_RAT_NR5G && ims.mask == XIGUA_IMS_MASK_VOICE_SMS);
+    uint8_t pref_ind[32];
+    const uint32_t plen = xigua_nas_ims_pref_build_ind(ims.radio_if, ims.mask, pref_ind, sizeof pref_ind);
+    CHECK(plen == 19u && cbd_rd16(pref_ind + 3) == XIGUA_NAS_IMS_PREF_IND);
+
+    uint8_t vonr_req[16] = { 0, 5, 0, 0x0b, 0x01, 7, 0, 0x01, 4, 0, 1, 0, 0, 0 };
+    uint32_t vonr_state = 9;
+    CHECK(xigua_nas_vonr_request_valid(vonr_req, 14, &vonr_state) && vonr_state == 1u);
+    vonr_req[10] = 2u;
+    CHECK(!xigua_nas_vonr_request_valid(vonr_req, 14, &vonr_state));
+
+    uint8_t uac_tlv[8];
+    CHECK(xigua_nas_uac_encode_status_tlv(XIGUA_NAS_UAC_STATUS_ALLOWED, uac_tlv, sizeof uac_tlv) == 7u);
+
+    uint8_t call_req[32] = { 0, 9, 0, 0xa1, 0, 0, 0 };
+    uint32_t cw = 7;
+    cw += cbd_tlv_u32(call_req + cw, sizeof call_req - cw, 0x01, XIGUA_NAS_CALL_STATUS_START);
+    const uint8_t voice_ct[8] = { 1, 0, 0, 0, 0, 0, 0, 0 };
+    cw += cbd_tlv(call_req + cw, sizeof call_req - cw, 0x10, voice_ct, 8);
+    cbd_wr16(call_req + 5, cw - 7);
+    uint32_t cstatus = 99; uint64_t ctype = 0;
+    CHECK(xigua_nas_call_state_parse(call_req, cw, &cstatus, &ctype) && cstatus == 0u && ctype == 1u);
+    uint8_t uac_ind[64];
+    const uint32_t ulen = xigua_nas_build_uac_call_ind(XIGUA_NAS_UAC_STATUS_ALLOWED, ctype, XIGUA_NAS_RAT_NR5G, 0, uac_ind, sizeof uac_ind);
+    CHECK(ulen == 36u && cbd_rd16(uac_ind + 3) == XIGUA_NAS_UAC_CALL_IND);
+
+    /* WDS StartNetworkInterface failure -> 0x0022 status ind, and IPv6 DAD 0x5561 */
+    uint8_t wds_fail[48] = { 2, 1, 0, 0x20, 0, 0, 0 };
+    uint32_t fw = 7;
+    const uint8_t err_call_failed[4] = { 1, 0, 0x0e, 0 };
+    const uint8_t v11_3gpp[4] = { 6, 0, 51, 0 };
+    fw += cbd_tlv(wds_fail + fw, sizeof wds_fail - fw, 0x02, err_call_failed, 4);
+    fw += cbd_tlv(wds_fail + fw, sizeof wds_fail - fw, 0x11, v11_3gpp, 4);
+    cbd_wr16(wds_fail + 5, fw - 7);
+    uint8_t status_ind[48];
+    const uint32_t slen = xigua_wds_build_start_fail_status_ind(wds_fail, fw, 4u, status_ind, sizeof status_ind);
+    CHECK(slen > 7u && status_ind[0] == 4u && cbd_rd16(status_ind + 3) == 0x0022u);
+
+    const uint8_t ip6_global[16] = { 0x24, 0x09, 0x89, 0x00, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2 };
+    const uint8_t ip6_ll[16] = { 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    uint8_t dad_ind[32];
+    CHECK(xigua_wds_build_dad_complete_ind(ip6_global, 64, dad_ind, sizeof dad_ind) == 27u);
+    CHECK(cbd_rd16(dad_ind + 3) == XIGUA_WDS_DAD_COMPLETE_IND);
+    CHECK(!xigua_wds_build_dad_complete_ind(ip6_ll, 64, dad_ind, sizeof dad_ind));
+
+    /* UIM CSIM strip when USIM is READY */
+    uint8_t uim_tlv[64] = { 0 };
+    cbd_wr16(uim_tlv + 0, 0x0000); /* gw[0] = slot 0 app 0 */
+    cbd_wr16(uim_tlv + 2, 0x0001); /* c1x[0] = slot 0 app 1 */
+    cbd_wr16(uim_tlv + 4, 0xffff); cbd_wr16(uim_tlv + 6, 0xffff);
+    uim_tlv[8] = 1; /* 1 slot */
+    uim_tlv[9] = 1; /* card present */
+    uim_tlv[14] = 2; /* 2 apps */
+    uim_tlv[15] = 2; uim_tlv[16] = 7; /* app 0: USIM READY, aid_len 0 */
+    uim_tlv[29] = 4; uim_tlv[30] = 2; /* app 1: CSIM, aid_len 0 */
+    uint8_t uim_sdu[96] = { 4, 0, 0, 0x32, 0, 0, 0 };
+    uint32_t uw = 7 + cbd_tlv(uim_sdu + 7, sizeof uim_sdu - 7, 0x10, uim_tlv, 43);
+    cbd_wr16(uim_sdu + 5, uw - 7);
+    uint8_t uim_out[96];
+    int stripped = 0;
+    const uint32_t uout = xigua_uim_strip_csim_when_usim_ready(CBD_SVC_UIM, uim_sdu, uw, uim_out, sizeof uim_out, &stripped);
+    CHECK(uout == uw - 14u && stripped == 1);
+    const uint8_t *stlv = cbd_find(uim_out, uout, 0x10, &len);
+    CHECK(stlv && cbd_rd16(stlv + 0) == 0x0000 && cbd_rd16(stlv + 2) == 0xffff && stlv[14] == 1);
+
+    /* 64-bit monotonic ms control context: eliminates 32-bit overflow when recovery timer = 0 */
+    QcomControlContext unbounded = { 1, 0, 1 };
+    CHECK(qcom_control_context_ready(unbounded, 0));
+    CHECK(qcom_control_context_ready(unbounded, (uint64_t)UINT32_MAX + 1000000ull));
+    QcomControlContext beyond32 = { 2, (uint64_t)UINT32_MAX + 5000ull, 1 };
+    CHECK(qcom_control_context_ready(beyond32, (uint64_t)UINT32_MAX + 4999ull));
+    CHECK(!qcom_control_context_ready(beyond32, (uint64_t)UINT32_MAX + 5000ull));
+    QcomControlContext denied = { 3, 0, 0 };
+    CHECK(!qcom_control_context_ready(denied, 100));
+    CHECK(qcom_control_context_deadline_ms(1000, 0) == 0);
+    CHECK(qcom_control_context_deadline_ms(UINT64_MAX - 10, 100) == UINT64_MAX);
+
+    if (!failures) printf("PASS plmn 0x44->0x40, ap-ims helpers and 64-bit control context\n");
+}
+
 int main(void)
 {
     test_qmux();
@@ -832,5 +1066,7 @@ int main(void)
     test_data();
     test_esim();
     test_esim_cache();
+    test_dual_sim_and_guards();
+    test_plmn_and_ims_and_control_context();
     return failures ? 1 : 0;
 }

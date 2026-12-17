@@ -6,6 +6,9 @@
 #define COACHZ_BB_PDP_H
 #include "coachz_bb_data.h"
 #define CBP_INTERFACES 4u
+#ifndef CBP_MTU
+#define CBP_MTU 1492u
+#endif
 #define CBP_START 0x20u
 #define CBP_STOP 0x21u
 #define CBP_STATUS 0x22u
