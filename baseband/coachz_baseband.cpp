@@ -25,6 +25,9 @@
 #include "coachz_bb_data.h"
 #include "coachz_bb_pdp.h"
 #include "coachz_bb_esim.h"
+#include "qcom_nas_plmn_name.h"
+#include "qcom_nas_ims_pref.h"
+#include "qcom_control_context.h"
 
 #define BB_FRAME_MAX (64u * 1024u)       // one read or write: a QMUX frame, a SAHARA packet or a READ_DATA answer
 // Frames waiting for ABM, per channel. At boot the 53 clients' registrations and indications arrive faster than ABM reads; with 64 the
@@ -80,13 +83,27 @@ static uint8_t bb_uim_cid[BB_TX];
 static uint8_t *bb_esim_in, *bb_esim_resp;
 #define BB_ESIM_BYTES (1024u * 1024u)
 
-static uint32_t bb_now_ms(void)
+static uint64_t bb_now_ms64(void)
 {
   uint64_t ticks, ns;
   clock_get_uptime(&ticks);
   absolutetime_to_nanoseconds(ticks, &ns);
-  return (uint32_t)(ns / 1000000u);
+  return ns / 1000000ull;
 }
+
+static uint32_t bb_now_ms(void)
+{
+  return (uint32_t)bb_now_ms64();
+}
+
+static struct XiguaNasImsPrefState bb_ims_pref;
+static uint8_t bb_ims_pref_sub_ch[CBQ_MAX_CLIENTS];
+static uint8_t bb_ims_pref_sub_cid[CBQ_MAX_CLIENTS];
+static uint8_t bb_ims_pref_sub_on[CBQ_MAX_CLIENTS];
+static int bb_plmn_slot = -1;
+static uint16_t bb_plmn_txn = 0x5100u;
+static uint16_t bb_plmn_mcc, bb_plmn_mnc;
+static uint8_t bb_plmn_pcs, bb_plmn_queried;
 
 extern "C" {
 int coachz_baseband_enabled(void);
@@ -319,8 +336,123 @@ static void bb_pdp_note(uint32_t local_port, uint32_t cid, uint32_t channel, con
 static void bb_sim_request(const struct cbq_result &r, const uint8_t *sdu);
 
 // A request for the modem, with the data port named as this modem has it.
+static void bb_nas_emit_ims_pref_ind(void)
+{
+  if (!bb_ims_pref.valid) return;
+  uint8_t ind[32];
+  const uint32_t ind_len = xigua_nas_ims_pref_build_ind(bb_ims_pref.radio_if, bb_ims_pref.mask, ind, sizeof ind);
+  if (!ind_len || ind_len + CBQ_HDR > sizeof bb_out) return;
+  for (uint32_t i = 0; i < CBQ_MAX_CLIENTS; ++i) {
+    if (!bb_ims_pref_sub_on[i]) continue;
+    const auto &cl = bb_qmux.client[i];
+    if (!cl.used || cl.service != CBD_SVC_NAS || cl.channel != bb_ims_pref_sub_ch[i] || cl.cid != bb_ims_pref_sub_cid[i]) {
+      bb_ims_pref_sub_on[i] = 0;
+      continue;
+    }
+    const uint32_t hdr = cbq_frame_header(bb_out, ind_len, CBD_SVC_NAS, cl.cid);
+    memcpy(bb_out + hdr, ind, ind_len);
+    bb_push(cl.channel ? CBH_QMUX2 : CBH_QMUX1, bb_out, hdr + ind_len);
+  }
+}
+
+static void bb_nas_query_plmn(uint16_t mcc, uint16_t mnc, uint8_t pcs)
+{
+  if (bb_plmn_queried && bb_plmn_mcc == mcc && bb_plmn_mnc == mnc && bb_plmn_pcs == pcs) return;
+  const struct cbq_server *server = cbq_server_find(&bb_qmux, CBD_SVC_NAS);
+  if (!server) return;
+  if (bb_plmn_slot < 0) bb_plmn_slot = cbq_client_alloc(&bb_qmux, CBQ_INTERNAL, CBD_SVC_NAS);
+  if (bb_plmn_slot < 0) return;
+  uint8_t req[32];
+  const uint16_t txn = ++bb_plmn_txn ? bb_plmn_txn : (bb_plmn_txn = 1u);
+  const unsigned n = qcom_nas_build_plmn_name_req(txn, mcc, mnc, pcs, req, sizeof req);
+  if (!n) return;
+  bb_plmn_mcc = mcc; bb_plmn_mnc = mnc; bb_plmn_pcs = pcs; bb_plmn_queried = 1;
+  bb_queue_tx(CBQ_PORT_BASE + (uint32_t)bb_plmn_slot, server->node, server->port, req, n);
+}
+
+static void bb_nas_handle_plmn_resp(const uint8_t *sdu, uint32_t size)
+{
+  uint8_t ind[256];
+  QcomNasPlmnNameParts parts = {};
+  const unsigned ind_len = qcom_nas_build_opname_ind_from_plmn_resp(sdu, size, ind, sizeof ind, &parts);
+  if (!ind_len || ind_len + CBQ_HDR > sizeof bb_out) return;
+  for (uint32_t i = 0; i < CBQ_MAX_CLIENTS; ++i) {
+    const auto &cl = bb_qmux.client[i];
+    if (!cl.used || cl.service != CBD_SVC_NAS || cl.channel >= CBQ_CHANNELS) continue;
+    const uint32_t hdr = cbq_frame_header(bb_out, ind_len, CBD_SVC_NAS, cl.cid);
+    memcpy(bb_out + hdr, ind, ind_len);
+    bb_push(cl.channel ? CBH_QMUX2 : CBH_QMUX1, bb_out, hdr + ind_len);
+  }
+}
+
+static int bb_nas_ims_host_request(const struct cbq_result &r, const uint8_t *sdu)
+{
+  if (r.service != CBD_SVC_NAS || !cbd_sdu_ok(sdu, r.len) || sdu[0] != 0u) return 0;
+  const uint32_t channel = r.channel ? CBH_QMUX2 : CBH_QMUX1;
+  const uint16_t msg = cbd_rd16(sdu + 3);
+  if (msg == 0x0003u) {
+    uint32_t vlen = 0;
+    const uint8_t *v = cbd_find(sdu, r.len, XIGUA_NAS_REG_IMS_PREF_TLV, &vlen);
+    const uint32_t slot = r.local_port - CBQ_PORT_BASE;
+    if (v && vlen >= 1u && slot < CBQ_MAX_CLIENTS) {
+      bb_ims_pref_sub_ch[slot] = r.channel;
+      bb_ims_pref_sub_cid[slot] = r.cid;
+      bb_ims_pref_sub_on[slot] = v[0] != 0u ? 1u : 0u;
+    }
+    return 0; /* forward NAS IndicationRegister to modem as usual */
+  }
+  if (msg == XIGUA_NAS_GET_IMS_PREF) {
+    uint8_t tlvs[16];
+    const uint32_t tlen = bb_ims_pref.valid ?
+      xigua_nas_ims_pref_encode_tlv(XIGUA_NAS_IMS_PREF_RESP_TLV, bb_ims_pref.radio_if, bb_ims_pref.mask, tlvs, sizeof tlvs) : 0u;
+    const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, 0, tlen ? tlvs : nullptr, tlen, bb_out, sizeof bb_out);
+    if (n) bb_push(channel, bb_out, n);
+    return 1;
+  }
+  if (msg == XIGUA_NAS_UPDATE_VONR) {
+    uint32_t state = 0;
+    const uint32_t err = xigua_nas_vonr_request_valid(sdu, r.len, &state) ? 0u : 0x30u;
+    const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, err, nullptr, 0, bb_out, sizeof bb_out);
+    if (n) bb_push(channel, bb_out, n);
+    return 1;
+  }
+  if (msg == XIGUA_NAS_START_IMS_REG_UAC || msg == XIGUA_NAS_STOP_IMS_REG_UAC) {
+    uint8_t tlvs[12];
+    const uint32_t tlen = msg == XIGUA_NAS_START_IMS_REG_UAC ?
+      xigua_nas_uac_encode_status_tlv(XIGUA_NAS_UAC_STATUS_ALLOWED, tlvs, sizeof tlvs) : 0u;
+    const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, 0, tlen ? tlvs : nullptr, tlen, bb_out, sizeof bb_out);
+    if (n) bb_push(channel, bb_out, n);
+    return 1;
+  }
+  if (msg == XIGUA_NAS_IMS_CALL_STATE) {
+    uint32_t status = 0;
+    uint64_t call_type = 0;
+    const int parsed = xigua_nas_call_state_parse(sdu, r.len, &status, &call_type);
+    const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, parsed ? 0u : 0x30u, nullptr, 0, bb_out, sizeof bb_out);
+    if (n) bb_push(channel, bb_out, n);
+    if (parsed && status == XIGUA_NAS_CALL_STATUS_START) {
+      uint8_t ind[64];
+      const uint8_t mode = bb_ims_pref.valid && bb_ims_pref.radio_if ? bb_ims_pref.radio_if : XIGUA_NAS_RAT_LTE;
+      const uint32_t ilen = xigua_nas_build_uac_call_ind(XIGUA_NAS_UAC_STATUS_ALLOWED, call_type, mode, 0u, ind, sizeof ind);
+      if (ilen && ilen + CBQ_HDR <= sizeof bb_out) {
+        const uint32_t hdr = cbq_frame_header(bb_out, ilen, CBD_SVC_NAS, r.cid);
+        memcpy(bb_out + hdr, ind, ilen);
+        bb_push(channel, bb_out, hdr + ilen);
+      }
+    }
+    return 1;
+  }
+  return 0;
+}
+
 static void bb_to_modem(const struct cbq_result &r, const uint8_t *sdu)
 {
+  if (!cbd_board_request_allowed(r.service, sdu, r.len)) {
+    const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, 0u, nullptr, 0, bb_out, sizeof bb_out);
+    if (n) bb_push(r.channel ? CBH_QMUX2 : CBH_QMUX1, bb_out, n);
+    return;
+  }
+  if (bb_nas_ims_host_request(r, sdu)) return;
   if (r.service == CBD_SVC_WDS) bb_pdp_note(r.local_port, r.cid, r.channel, sdu, r.len);
   bb_sim_request(r, sdu);
   if (r.service == CBE_SVC_UIM && bb_esim.route_failed) {
@@ -409,27 +541,39 @@ static void bb_esim_step(void)
     printf("COACHZ baseband: esim event %u a%u b%u c%u d%u e%u\n", event.kind, event.a, event.b, event.c, event.d, event.e);
 }
 
-// The activation indication (coachz_bb_data.h) to the BSP client that registered, with slot one's ICCID and IMSI once the card gave them.
-static uint8_t bb_iccid[CBD_ICCID_BYTES], bb_imsi[CBD_IMSI_BYTES], bb_iccid_known, bb_imsi_known, bb_act_known, bb_act_channel, bb_act_cid;
-static void bb_activation_indicate(void)
+// Dual-SIM two-phase activation indication (coachz_bb_data.h):
+// Phase 1 (include_sim_identity == false) activates baseband without 0x4f/0x50/0x51/ICCID/IMSI so CommCenter
+// transitions isBasebandActivated() before observing 0 -> kProvisioned transitions for slot 1 and/or slot 2.
+static uint8_t bb_iccid[2][CBD_ICCID_BYTES], bb_imsi[2][CBD_IMSI_BYTES];
+static uint8_t bb_iccid_known[2], bb_imsi_known[2], bb_act_known, bb_act_channel, bb_act_cid;
+static void bb_activation_indicate(bool include_sim_identity = true)
 {
   if (!bb_act_known) return;
-  uint8_t tlvs[CBD_ACTIVATION_SIM_TLVS];
-  const uint32_t t = cbd_activation_state(tlvs, sizeof tlvs, bb_iccid_known ? bb_iccid : nullptr, bb_imsi_known ? bb_imsi : nullptr);
+  uint8_t tlvs[CBD_ACTIVATION_DUAL_TLVS];
+  const uint8_t p0 = include_sim_identity && bb_iccid_known[0] ? 1u : 0u;
+  const uint8_t p1 = include_sim_identity && bb_iccid_known[1] ? 1u : 0u;
+  const uint8_t emb0 = bb_esim.caps[0] != 0u ? 1u : 0u;
+  const uint8_t emb1 = bb_esim.caps[1] != 0u ? 1u : 0u;
+  const uint32_t t = cbd_activation_state_dual(tlvs, sizeof tlvs,
+      p0, p0 ? bb_iccid[0] : nullptr, (p0 && bb_imsi_known[0]) ? bb_imsi[0] : nullptr,
+      p1, p1 ? bb_iccid[1] : nullptr, (p1 && bb_imsi_known[1]) ? bb_imsi[1] : nullptr,
+      emb0, emb1);
   const uint32_t n = cbq_private_indication(CBD_BSP_ACTIVATION_REGISTER, CBD_SVC_BSP, bb_act_cid, tlvs, t, bb_out, sizeof bb_out);
   if (n) bb_push(bb_act_channel, bb_out, n);
 }
 
-// CommCenter's own EF_ICCID and EF_IMSI reads: the request's client, transaction and file, so the answer can be recognized. Never logged.
-struct bb_sim_read { uint8_t used, channel, cid; uint16_t txn, file; };
-static bb_sim_read bb_sim_reads[8];
+// CommCenter's own EF_ICCID and EF_IMSI reads: client, transaction, file, and slot (0 or 1). Never logged.
+struct bb_sim_read { uint8_t used, channel, cid, sim_slot; uint16_t txn, file; };
+static bb_sim_read bb_sim_reads[16];
 static uint32_t bb_sim_next;
 static void bb_sim_request(const struct cbq_result &r, const uint8_t *sdu)
 {
   if (r.service != CBD_SVC_UIM) return;
   const uint32_t file = cbd_uim_read_file(sdu, r.len);
   if (file != CBD_EF_ICCID && file != CBD_EF_IMSI) return;
-  bb_sim_reads[bb_sim_next++ % 8] = { 1, r.channel, r.cid, cbd_rd16(sdu + 1), (uint16_t)file };
+  const int slot = cbd_uim_read_slot(sdu, r.len);
+  const uint8_t sim_slot = slot == 1 ? 1u : 0u;
+  bb_sim_reads[bb_sim_next++ % 16] = { 1, r.channel, r.cid, sim_slot, cbd_rd16(sdu + 1), (uint16_t)file };
 }
 static void bb_sim_answer(const struct cbq_result &r, const uint8_t *sdu, uint32_t n)
 {
@@ -437,17 +581,19 @@ static void bb_sim_answer(const struct cbq_result &r, const uint8_t *sdu, uint32
   for (auto &q : bb_sim_reads) {
     if (!q.used || q.channel != r.channel || q.cid != r.cid || q.txn != cbd_rd16(sdu + 1)) continue;
     q.used = 0;
+    const unsigned s = q.sim_slot < 2u ? q.sim_slot : 0u;
     uint8_t ef[16], value[CBD_ICCID_BYTES];
     const uint32_t len = cbd_uim_read_content(sdu, n, ef, sizeof ef);
     const bool iccid = q.file == CBD_EF_ICCID;
     if (iccid ? !cbd_iccid_from_ef(ef, len, value) : !cbd_imsi_from_ef(ef, len, value)) return;
-    uint8_t *have = iccid ? bb_iccid : bb_imsi, *known = iccid ? &bb_iccid_known : &bb_imsi_known;
+    uint8_t *have = iccid ? bb_iccid[s] : bb_imsi[s];
+    uint8_t *known = iccid ? &bb_iccid_known[s] : &bb_imsi_known[s];
     const uint32_t size = iccid ? CBD_ICCID_BYTES : CBD_IMSI_BYTES;
     if (*known && !memcmp(value, have, size)) return;
     memcpy(have, value, size); *known = 1;
-    printf("COACHZ baseband: slot one %s read from the card, activation indication %s\n", iccid ? "ICCID" : "IMSI",
-           bb_act_known ? "sent again with it" : "waits for registration");
-    bb_activation_indicate();
+    printf("COACHZ baseband: slot %u %s read from the card, activation indication %s\n", s + 1u,
+           iccid ? "ICCID" : "IMSI", bb_act_known ? "sent again with it" : "waits for registration");
+    bb_activation_indicate(true);
     return;
   }
 }
@@ -499,10 +645,11 @@ static int bb_private_answer(uint32_t channel, const struct cbq_result &r, const
     const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, 0, 0, 0, bb_out, sizeof bb_out);
     if (n) bb_push(channel, bb_out, n);
     bb_act_known = 1; bb_act_channel = (uint8_t)channel; bb_act_cid = r.cid;
-    bb_activation_indicate();
+    bb_activation_indicate(false);
+    if (bb_iccid_known[0] || bb_iccid_known[1]) bb_activation_indicate(true);
     if (bb_activations++ < 4)
-      printf("COACHZ baseband: activation register answered, state activated, slot one ICCID %s, IMSI %s\n", bb_iccid_known ? "included" : "not read yet",
-             bb_imsi_known ? "included" : "not read yet");
+      printf("COACHZ baseband: activation register answered, state activated, slot1=%u/%u slot2=%u/%u\n",
+             bb_iccid_known[0], bb_imsi_known[0], bb_iccid_known[1], bb_imsi_known[1]);
     return 1;
   }
   return 0;
@@ -1193,6 +1340,8 @@ extern "C" int coachz_baseband_qrtr(uint32_t dst_port, uint32_t src_node, uint32
     bb_trace("int-rx", 0, r.service, r.cid, static_cast<const uint8_t *>(body), size);
     if (bb_esim_slot >= 0 && dst_port == CBQ_PORT_BASE + (uint32_t)bb_esim_slot) {
       cbe_answer(&bb_esim, static_cast<const uint8_t *>(body), size, bb_now_ms());
+    } else if (bb_plmn_slot >= 0 && dst_port == CBQ_PORT_BASE + (uint32_t)bb_plmn_slot) {
+      bb_nas_handle_plmn_resp(static_cast<const uint8_t *>(body), size);
     } else if (cbd_answer(&bb_data, r.service, static_cast<const uint8_t *>(body), size)) bb_data_step();
   } else if (r.kind == CBQ_TO_HOST) {
     if (r.service == CBD_SVC_WDS) bb_pdp_note(dst_port, r.cid, r.channel, static_cast<const uint8_t *>(body), size);
@@ -1203,13 +1352,45 @@ extern "C" int coachz_baseband_qrtr(uint32_t dst_port, uint32_t src_node, uint32
       IOLockUnlock(bb_lock);
       return 1;
     }
-    const uint32_t fixed = cbe_card_status_fix(&bb_esim, r.service,
-      static_cast<const uint8_t *>(body), size, bb_fix, sizeof bb_fix);
+    const uint32_t host_ch = r.channel == 0 ? CBH_QMUX1 : CBH_QMUX2;
+    uint32_t fixed = cbe_card_status_fix(&bb_esim, r.service, sdu, size, bb_fix, sizeof bb_fix);
+    const uint8_t *cur_sdu = fixed ? bb_fix : sdu;
+    uint32_t cur_len = fixed ? fixed : size;
+    if (r.service == CBD_SVC_UIM) {
+      uint8_t stripped_buf[2048];
+      int stripped = 0;
+      const uint32_t slen = xigua_uim_strip_csim_when_usim_ready(r.service, cur_sdu, cur_len, stripped_buf, sizeof stripped_buf, &stripped);
+      if (slen && slen <= sizeof bb_fix) {
+        memcpy(bb_fix, stripped_buf, slen);
+        fixed = slen;
+        cur_sdu = bb_fix;
+        cur_len = slen;
+      }
+    }
     if (fixed) {
-      cbq_frame_header(bb_out, fixed, r.service, r.cid);
-      memcpy(bb_out + CBQ_HDR, bb_fix, fixed);
-      bb_push(r.channel == 0 ? CBH_QMUX1 : CBH_QMUX2, bb_out, CBQ_HDR + fixed);
-    } else bb_push(r.channel == 0 ? CBH_QMUX1 : CBH_QMUX2, bb_out, r.len);
+      cbq_frame_header(bb_out, cur_len, r.service, r.cid);
+      memcpy(bb_out + CBQ_HDR, cur_sdu, cur_len);
+      bb_push(host_ch, bb_out, CBQ_HDR + cur_len);
+    } else bb_push(host_ch, bb_out, r.len);
+    if (r.service == CBD_SVC_NAS) {
+      if (xigua_nas_ims_pref_observe_sysinfo(&bb_ims_pref, sdu, size))
+        bb_nas_emit_ims_pref_ind();
+      uint16_t mcc = 0, mnc = 0;
+      uint8_t pcs = 0;
+      if (qcom_nas_extract_plmn(sdu, size, &mcc, &mnc, &pcs))
+        bb_nas_query_plmn(mcc, mnc, pcs);
+    }
+    if (r.service == CBD_SVC_WDS) {
+      const uint32_t slot = dst_port - CBQ_PORT_BASE;
+      const uint8_t fam = slot < CBQ_MAX_CLIENTS ? bb_pdp_clients[slot].family : 0u;
+      uint8_t fail_ind[48];
+      const uint32_t flen = xigua_wds_build_start_fail_status_ind(sdu, size, fam, fail_ind, sizeof fail_ind);
+      if (flen && flen + CBQ_HDR <= sizeof bb_out) {
+        const uint32_t hdr = cbq_frame_header(bb_out, flen, CBD_SVC_WDS, r.cid);
+        memcpy(bb_out + hdr, fail_ind, flen);
+        bb_push(host_ch, bb_out, hdr + flen);
+      }
+    }
     bb_sim_answer(r, sdu, size);   // after the answer itself: bb_activation_indicate reuses bb_out
   }
   IOLockUnlock(bb_lock);

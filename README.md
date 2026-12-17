@@ -2,26 +2,25 @@
 
 Qualcomm baseband bridge for XNU and iOS, with the SC7180 IPA v4.2 data path.
 
-The implementation is by **HoshinoYumeka ([@chiba233](https://github.com/chiba233))**. It is extracted from [Trogdor-ipadOS](https://github.com/chiba233/Trogdor-ipadOS) at `58b5bc8bfc04482014ff403078435e581e58a5b0`. Original commits, authors and the BSD-2-Clause license are retained. [UPSTREAM.json](UPSTREAM.json) records source paths, original hashes and local compatibility patches.
+The core implementation is by **HoshinoYumeka ([@chiba233](https://github.com/chiba233))**, extracted from [Trogdor-ipadOS](https://github.com/chiba233/Trogdor-ipadOS) at `58b5bc8bfc04482014ff403078435e581e58a5b0`. The iOS 27, dual-SIM activation, AP-IMS, PLMN operator-name, and Skywalk flowswitch PDP fixes are ported from **breezeczz ([unixnu-xigua](https://github.com/breezeczz/unixnu-xigua))**. Original commits, authors, and licenses are retained. [UPSTREAM.json](UPSTREAM.json) records source paths, hashes, and local compatibility patches.
 
 ## Implementation
 
 | Directory | Contents |
 | --- | --- |
-| `baseband/` | QMUX/QRTR, QMI CTL, SAHARA, AppleBaseband services, IPA data-port setup, SIM activation identity, raw-IP PDP interfaces and eSIM Tape/UIM. |
-| `ipa/` | IPA v4.2 configuration, GSI, command/RX channels, QMI startup handshake and QMAP framing. |
-| `platform/coachz/` | SC7180 DMA layout, startup/poll wiring and the XNU firmware/service integration patch. |
-| `tests/` | Imported protocol and register models. |
+| `baseband/` | QMUX/QRTR, QMI CTL, SAHARA, AppleBaseband services, configurable IPA data-port setup and WDA readback, dual-SIM activation identity, raw-IP Skywalk PDP interfaces, PLMN `0x0044->0x0040`, AP-IMS helpers, 64-bit control-context deadlines, and eSIM Tape/UIM. |
+| `ipa/` | IPA v4.2 configuration, GSI, command/RX channels, QMI startup handshake, and QMAP framing. |
+| `platform/coachz/` | SC7180 DMA layout, startup/poll wiring, and the XNU firmware/service integration patch. |
+| `tests/` | Host protocol, activation, AP-IMS, PLMN, control-context, and IPA/GSI register models. |
 
-The Coachz implementation runs on iOS 17 (21H461). With the device's factory FSG data, About shows IMEI, ICCID and modem firmware. A valid SIM registers on LTE roaming with CS/PS attached. The status bar displays the operator and signal bars directly after a cold boot. Each ABM channel buffers up to 1,024 frames; the first 32 drops per channel report queue depth and message headers. The bridge reads ICCID and IMSI from the card and publishes them in reading-order BCD in the activation indication. The SIM matches its carrier bundle and LTE is shown. The carrier bundle's PRI/GRI segments are acknowledged and discarded, followed by FileTransferStatus `0xa001`, so CommCenter caches the configuration and stops resetting the baseband. BSP `0xb001` returns the chip ID and serial reported over BHI. Cellular IPv4 web loading works, including after PDP reconnects; IPv6 data, APN editing and long sessions are pending.
+### Highlights
 
-The bridge opens the IPA data port through DPM, configures WDA raw IP/QMAPv4, and translates the Apple PCIe endpoint to the modem's embedded endpoint. DPM/WDA setup and WDS/QOS binding succeed on Coachz. Activation indications include service-provisioned, accepted-slot, ICCID and IMSI fields. The raw-IP interfaces `pdp_ip0` through `pdp_ip3` map to QMAP muxes 1 through 4 with MTU 1492. WDS replies control each IPv4/IPv6 family independently; the IPA owner thread sends and receives packets. EFS writes currently live in memory until reboot.
+- **Skywalk raw-IP PDP (`pdp_ip0`..`pdp_ip3`)**: Uses modern XNU interface attachment (`init.flags = 0`, `uniqueid = "pdp_ip%u"`, `sndq_maxlen = 128`, `pre_enqueue`/`start`, batched `ifnet_dequeue_multi` TX, `bb_pdp_unplumb`, `SIOCGIFDEVMTU`/`SIOCGIFMEDIA`, `mbuf_pkthdr_setheader`), fixes the `ifnet_input()` double-free, and emits IPv6 DAD completion (`0x5561`).
+- **Dual-SIM activation & data-port guards**: Supports two-phase dual-slot BSP `0xb00c` activation (`CBD_CARD_PROVISIONED = 3`, `0x4f` emitted for slot-1 or slot-2-only SIMs), `cbd_uim_read_slot()`, configurable DPM/WDA aggregation and readback verification (`CBD_WDA_READBACK`), and `cbd_board_request_allowed()` guarding DMS operating mode 4 and DPM close.
+- **PLMN, AP-IMS, and 64-bit deadlines**: Includes `qcom_nas_plmn_name.h` (`0x0044->0x0040`), `qcom_nas_ims_pref.h` (`0x0073`/`0x0074`/`0x010b`/`0x1007`/`0x00a1->0x00e4`, WDS start-fail `0x0022`, UIM CSIM strip), and `qcom_control_context.h` (64-bit monotonic ms deadlines).
+- **eSIM Tape/UIM**: Discovers eUICC slots, preserves capability fields, caches read-only ES10 responses across 4 entries, and maps VINYL requests to ISD-R logical-channel APDUs.
 
-A four-entry read-only ES10 cache reuses card responses without switching away from the active SIM. State-changing card commands clear the cache. QMI header tracing has a 6,000-line budget.
-
-The eSIM Tape bridge discovers actual eUICC slots, preserves capability fields in card-status replies and indications, and maps VINYL requests to ISD-R logical-channel APDUs. Legacy GetCsn returns `0x204` so the native driver completes slot initialization. EID/capability requests use TLV `0x01`; Tape result headers are 11 bytes. Challenge, authentication and download preparation share one channel for the owning client. Terminal operations, errors, disconnect or 180 seconds of inactivity close the session and restore the original slot mapping. Recovery queries return an empty record set. The host models pass. On Coachz, eSIM appears in Settings with an incomplete page; profile provisioning remains unverified. Other Apple-private QMI requests return unsupported. SAHARA consumes the Apple boot exchange while the modem runs its Qualcomm firmware.
-
-## Build
+## Build and Test
 
 From a UniXNU resolved target tree with XNU compile records:
 
@@ -29,10 +28,12 @@ From a UniXNU resolved target tree with XNU compile records:
 python3 drivers/QcomBaseband/scripts/build.py --tree .
 ```
 
-This builds `build/qcom-baseband/libQcomBaseband.a` with the baseband IOKit bridge. Add `--coachz` to include the SC7180 IPA configuration, GSI and board adapter. `coachz_modem.c` includes the command, RX and modem implementations in one translation unit. `coachz_baseband.cpp` includes `coachz_bb_pdp.cpp` in its C++ translation unit. The build uses the selected kernel's compile records.
+Add `--coachz` to include the SC7180 IPA configuration, GSI, and board adapter. A board provides modem power/firmware startup, SMEM/SMP2P, GLINK/QRTR transport, and rmtfs, and connects through [QcomBaseband.h](baseband/QcomBaseband.h).
 
-A board provides modem power/firmware startup, SMEM/SMP2P, GLINK/QRTR transport and rmtfs. It calls the bridge through [QcomBaseband.h](baseband/QcomBaseband.h) and supplies `coachz_modem_data_send` and `coachz_modem_data_receiver` on the QRTR/IPA owner thread. `--coachz` supplies these packet hooks through the SC7180 adapter. See [Coachz integration](platform/coachz/README.md) and the [porting guide](https://unixnu.com/porting/baseband).
+Run all host models (compiled with `-std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined`):
 
-Run the imported host models with `python3 scripts/check.py`. Test cellular traffic with a SIM that has an active data plan.
+```sh
+python3 scripts/check.py
+```
 
-Vendor modem firmware, EFS/NV data and Apple `.bbfw` files are external build inputs. Record their source and destination in the device repository's `proprietary-files.txt`.
+Vendor modem firmware, EFS/NV data, and Apple `.bbfw` files are external build inputs recorded in the device repository's `proprietary-files.txt`.

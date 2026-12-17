@@ -19,28 +19,69 @@
 #define COACHZ_BB_DATA_H
 
 #include <stdint.h>
+#include <string.h>
 
+#define CBD_SVC_DMS 0x02u
 #define CBD_SVC_WDS 0x01u
 #define CBD_SVC_QOS 0x04u
 #define CBD_SVC_WDA 0x1au
 #define CBD_SVC_DPM 0x2fu
+#define CBD_DMS_SET_OPERATING_MODE 0x002eu
 #define CBD_WDS_BIND_MUX_DATA_PORT 0x00a2u
 #define CBD_QOS_BIND_DATA_PORT 0x002bu
 #define CBD_WDA_SET_DATA_FORMAT 0x0020u
 #define CBD_WDA_GET_DATA_FORMAT 0x0021u
 #define CBD_DPM_OPEN_PORT 0x0020u
+#define CBD_DPM_CLOSE_PORT 0x0021u
 
 #define CBD_EP_EMBEDDED 4u
 #define CBD_EP_INTERFACE 1u
-#define CBD_IPA_AP_MODEM_TX 1u        /* IPA v4.2 endpoint ids (ipa_data-v4.2.c), as coachz_ipa_qmi.h has them */
-#define CBD_IPA_AP_MODEM_RX 9u
+/* Optional board policy; enum values and endpoint TLV layout stay unchanged. */
+#ifndef QCOM_BASEBAND_MODEM_RX_ENDPOINT
+#define QCOM_BASEBAND_MODEM_RX_ENDPOINT 1u
+#endif
+#ifndef QCOM_BASEBAND_MODEM_TX_ENDPOINT
+#define QCOM_BASEBAND_MODEM_TX_ENDPOINT 9u
+#endif
+#define CBD_IPA_AP_MODEM_TX QCOM_BASEBAND_MODEM_RX_ENDPOINT
+#define CBD_IPA_AP_MODEM_RX QCOM_BASEBAND_MODEM_TX_ENDPOINT
 #define CBD_LLP_RAW_IP 2u
 #define CBD_DAP_QMAP 5u
 #define CBD_DAP_QMAPV4 8u
-#define CBD_DL_MAX_DATAGRAMS 32u
-#define CBD_DL_MAX_SIZE 32768u
+#define CBD_DAP_QMAPV5 9u
+#ifndef QCOM_BASEBAND_DL_MAX_DATAGRAMS
+#define QCOM_BASEBAND_DL_MAX_DATAGRAMS 32u
+#endif
+#ifndef QCOM_BASEBAND_DL_MAX_BYTES
+#define QCOM_BASEBAND_DL_MAX_BYTES 32768u
+#endif
+#ifndef QCOM_BASEBAND_UL_MAX_DATAGRAMS
+#define QCOM_BASEBAND_UL_MAX_DATAGRAMS 0u
+#endif
+#ifndef QCOM_BASEBAND_UL_MAX_BYTES
+#define QCOM_BASEBAND_UL_MAX_BYTES 0u
+#endif
+#ifndef QCOM_BASEBAND_QOS_HEADER
+#define QCOM_BASEBAND_QOS_HEADER -1
+#endif
+#ifndef QCOM_BASEBAND_DAP_FIRST
+#define QCOM_BASEBAND_DAP_FIRST CBD_DAP_QMAPV4
+#endif
+#ifndef QCOM_BASEBAND_DAP_SECOND
+#define QCOM_BASEBAND_DAP_SECOND CBD_DAP_QMAP
+#endif
+#ifndef QCOM_BASEBAND_WDA_READBACK
+#define QCOM_BASEBAND_WDA_READBACK 0
+#endif
+#define CBD_DL_MAX_DATAGRAMS QCOM_BASEBAND_DL_MAX_DATAGRAMS
+#define CBD_DL_MAX_SIZE QCOM_BASEBAND_DL_MAX_BYTES
 
-static const uint32_t cbd_daps[] = { CBD_DAP_QMAPV4, CBD_DAP_QMAP };
+static const uint32_t cbd_daps[] = {
+    QCOM_BASEBAND_DAP_FIRST
+#if QCOM_BASEBAND_DAP_SECOND
+    , QCOM_BASEBAND_DAP_SECOND
+#endif
+};
 
 static inline uint16_t cbd_rd16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
 static inline uint32_t cbd_rd32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
@@ -159,16 +200,39 @@ static inline uint32_t cbd_dpm_open(uint8_t *sdu, uint32_t room, uint32_t txn)
 static inline uint32_t cbd_wda_set(uint8_t *sdu, uint32_t room, uint32_t txn, uint32_t dap)
 {
     uint32_t w = 0;
-    if (room < 7u + 5u * 7u + 11u) return 0;
+    const uint32_t needed = 7u + 5u * 7u + 11u
+#if QCOM_BASEBAND_QOS_HEADER >= 0
+        + 4u
+#endif
+#if QCOM_BASEBAND_UL_MAX_DATAGRAMS
+        + 14u
+#endif
+        ;
+    if (room < needed) return 0;
     uint8_t *t = sdu + 7;
     const uint32_t r = room - 7u;
+#if QCOM_BASEBAND_QOS_HEADER >= 0
+    const uint8_t qos = (uint8_t)QCOM_BASEBAND_QOS_HEADER;
+    w += cbd_tlv(t + w, r - w, 0x10, &qos, 1);
+#endif
     w += cbd_tlv_u32(t + w, r - w, 0x11, CBD_LLP_RAW_IP);
     w += cbd_tlv_u32(t + w, r - w, 0x12, dap);
     w += cbd_tlv_u32(t + w, r - w, 0x13, dap);
     w += cbd_tlv_u32(t + w, r - w, 0x15, CBD_DL_MAX_DATAGRAMS);
     w += cbd_tlv_u32(t + w, r - w, 0x16, CBD_DL_MAX_SIZE);
+#if QCOM_BASEBAND_UL_MAX_DATAGRAMS
+    w += cbd_tlv_u32(t + w, r - w, 0x1b, QCOM_BASEBAND_UL_MAX_DATAGRAMS);
+    w += cbd_tlv_u32(t + w, r - w, 0x1c, QCOM_BASEBAND_UL_MAX_BYTES);
+#endif
     w += cbd_tlv_endpoint(t + w, r - w, 0x17);
     return cbd_request(sdu, txn, CBD_WDA_SET_DATA_FORMAT, w);
+}
+/* WDA Get Data Format for the embedded IPA endpoint (TLV 0x10). */
+static inline uint32_t cbd_wda_get(uint8_t *sdu, uint32_t room, uint32_t txn)
+{
+    if (room < 7u + 11u) return 0;
+    const uint32_t w = cbd_tlv_endpoint(sdu + 7, room - 7u, 0x10);
+    return w ? cbd_request(sdu, txn, CBD_WDA_GET_DATA_FORMAT, w) : 0;
 }
 
 /* The QMI error of a response, or 0xffff when it carries no result */
@@ -187,12 +251,15 @@ static inline uint32_t cbd_u32(const uint8_t *sdu, uint32_t n, uint32_t type)
 }
 
 /* The setup ModemManager runs before its first bind, as a sequence of requests and answers. */
-enum cbd_step { CBD_IDLE, CBD_DPM, CBD_WDA, CBD_DONE };
+enum cbd_step { CBD_IDLE, CBD_DPM, CBD_WDA, CBD_DONE, CBD_WDA_READBACK };
 struct cbd_setup {
     enum cbd_step step;
     uint32_t txn, dap_index, dpm_error, wda_error;
     uint32_t llp, ul_dap, dl_dap, dl_datagrams, dl_size;   /* as the modem reports them, 0xffffffff when it did not */
     uint8_t has_dpm, has_wda;
+    uint8_t verify_readback;
+    uint8_t get_verified;
+    uint32_t get_error;
 };
 /* Next request: its service in *service and its SDU in `sdu`; 0 when there is none. Call at the start and after each answer. */
 static inline uint32_t cbd_next(struct cbd_setup *s, uint8_t *sdu, uint32_t room, uint32_t *service)
@@ -202,6 +269,8 @@ static inline uint32_t cbd_next(struct cbd_setup *s, uint8_t *sdu, uint32_t room
     if (s->step == CBD_IDLE) {
         s->dpm_error = s->wda_error = 0xffffu;
         s->llp = s->ul_dap = s->dl_dap = s->dl_datagrams = s->dl_size = 0xffffffffu;
+        s->get_verified = 0;
+        s->get_error = 0xffffu;
         s->step = CBD_DPM;
         if (s->has_dpm) { *service = CBD_SVC_DPM; return cbd_dpm_open(sdu, room, s->txn); }
     }
@@ -214,6 +283,13 @@ static inline uint32_t cbd_next(struct cbd_setup *s, uint8_t *sdu, uint32_t room
         s->dap_index++;
         *service = CBD_SVC_WDA;
         return cbd_wda_set(sdu, room, s->txn, cbd_daps[s->dap_index]);
+    } else if (s->step == CBD_WDA && (QCOM_BASEBAND_WDA_READBACK || s->verify_readback) &&
+               s->has_dpm && s->has_wda && !s->dpm_error && !s->wda_error) {
+        s->step = CBD_WDA_READBACK;
+        s->get_verified = 0;
+        s->get_error = 0xffffu;
+        *service = CBD_SVC_WDA;
+        return cbd_wda_get(sdu, room, s->txn);
     }
     s->step = CBD_DONE;
     return 0;
@@ -222,6 +298,16 @@ static inline uint32_t cbd_next(struct cbd_setup *s, uint8_t *sdu, uint32_t room
 static inline int cbd_answer(struct cbd_setup *s, uint32_t service, const uint8_t *sdu, uint32_t n)
 {
     if (n < 7u || sdu[0] != 0x02 || cbd_rd16(sdu + 1) != s->txn) return 0;
+    if (s->step == CBD_WDA_READBACK && service == CBD_SVC_WDA && cbd_rd16(sdu + 3) == CBD_WDA_GET_DATA_FORMAT) {
+        const uint32_t err = cbd_error(sdu, n);
+        const uint32_t llp = cbd_u32(sdu, n, 0x11);
+        const uint32_t ul_dap = cbd_u32(sdu, n, 0x12);
+        const uint32_t dl_dap = cbd_u32(sdu, n, 0x13);
+        const uint32_t expected_dap = s->dap_index < sizeof cbd_daps / sizeof cbd_daps[0] ? cbd_daps[s->dap_index] : 0u;
+        s->get_verified = (!err && llp == CBD_LLP_RAW_IP && ul_dap == expected_dap && dl_dap == expected_dap) ? 1u : 0u;
+        s->get_error = s->get_verified ? 0u : (err ? err : 0xffffu);
+        return 1;
+    }
     if (s->step == CBD_DPM && service == CBD_SVC_DPM && cbd_rd16(sdu + 3) == CBD_DPM_OPEN_PORT) {
         s->dpm_error = cbd_error(sdu, n);
         return 1;
@@ -241,32 +327,14 @@ static inline int cbd_answer(struct cbd_setup *s, uint32_t service, const uint8_
 /*
  * Baseband activation (BSP 0xe2, ActivationRegister 0xb00c, QMIMav13ActivationCommandDriver): CommCenter registers, then takes the
  * state from the indication of the same id, TLV 0x01, one byte of bsp::ActivationState (0 kActivated, 1 kReady, 2 kNotReady, 3 kError).
- * An Apple modem reports kActivated once its activation ticket is accepted; until then CommCenter keeps /cc/props/baseband_activated
- * false, which stops operator names, network attach and data contexts. This modem has no activation lock: it is activated.
- *
- * The same indication carries the service provisioned state. Without it CommCenter keeps baseband_service_provisioned_states at
- * kUnknown and gives up the operator name ("not provisioned"), and the interface shows no service while the modem is registered.
- * TLV 0x4f (one byte, parseLegacyTlvs): 2 is kProvisioned, 3 kNotProvisioned. TLV 0x50 and 0x51 (one byte each, slot one and two,
- * parseMutableTlvs): 2 is kCardProvisionedStateProvisioned. Slot two has no card here, so 0x51 is left out.
- *
- * TLV 0x56 and 0x57 (Slot1IsAccepted, Slot2IsAccepted, one byte, nonzero true) are the activation's verdict on each slot's SIM, the
- * SIM lock. While slot one is not accepted CommCenter logs "Baseband activation result is unexpected!" and "BB activated, but there
- * is no SIM" on every activation query and sets the service provisioned state back to kUnknown. This modem has no SIM lock: both
- * slots are accepted.
- *
- * Whether a slot holds a SIM at all is the slot's own record in ActivationInfo (slot one at +0x60, its present flag at +0x110; slot
- * two at +0x110, flag at +0x1c0). parseMutableTlvs fills slot one's record, and sets the flag, from TLV 0x42 (ActivationIccidSlot1,
- * 10 bytes); 0x43 is its IMSI (8 bytes), 0x44 and 0x45 its GIDs, 0x46 to 0x49 the same for slot two. ActivationInfo +0x1c8 is the OR of
- * the two flags, and pp reads it: without 0x42 every activation query ends in "BB activated, but there is no SIM". pp then hands the
- * slot's ICCID and IMSI to carrier bundle matching (kCTPostponementInfoICCID, kCTPostponementInfoIMSI) through
- * createActivationStringFromData, which prints the bytes as hex and drops a trailing F: both are BCD in reading order, padded with F.
- * With the ICCID alone matching answers "There is no CarrierID or SIM Info present", the bundle technology stays kUnknown and the
- * carrier bundle is never set up (no APN, no data context). So both, as read from the card, go into the indication once known.
+ * TLV 0x4f (one byte, parseLegacyTlvs): 2 is kProvisioned, 3 kNotProvisioned.
+ * TLV 0x50 and 0x51 (one byte each, slot one and two, parseMutableTlvs lut 0x0402010300): 2 is kNotProvisioned, 3 is kProvisioned.
  */
 #define CBD_SVC_BSP 0xe2u
 #define CBD_BSP_ACTIVATION_REGISTER 0xb00cu
 #define CBD_ACTIVATED 0u
-#define CBD_PROVISIONED 2u
+#define CBD_PROVISIONED 2u       /* TLV 0x4f (ActivationServiceProvisioned: 2 -> kProvisioned) */
+#define CBD_CARD_PROVISIONED 3u  /* TLV 0x50/0x51 (ActivationCardProvisionedSlot1/2: 3 -> kProvisioned) */
 #define CBD_ACCEPTED 1u
 #define CBD_ICCID_BYTES 10u
 #define CBD_IMSI_BYTES 8u
@@ -274,12 +342,12 @@ static inline int cbd_answer(struct cbd_setup *s, uint32_t service, const uint8_
 #define CBD_ACTIVATION_SIM_TLVS (CBD_ACTIVATION_TLVS + 3u + CBD_ICCID_BYTES + 3u + CBD_IMSI_BYTES)
 static inline uint32_t cbd_activation_state(uint8_t *tlvs, uint32_t room, const uint8_t *iccid, const uint8_t *imsi)
 {
-    const uint8_t state = CBD_ACTIVATED, provisioned = CBD_PROVISIONED, accepted = CBD_ACCEPTED;
+    const uint8_t state = CBD_ACTIVATED, provisioned = CBD_PROVISIONED, card_provisioned = CBD_CARD_PROVISIONED, accepted = CBD_ACCEPTED;
     const uint32_t need = CBD_ACTIVATION_TLVS + (iccid ? 3u + CBD_ICCID_BYTES : 0u) + (iccid && imsi ? 3u + CBD_IMSI_BYTES : 0u);
     if (room < need) return 0;
     uint32_t w = cbd_tlv(tlvs, room, 0x01, &state, 1);
     w += cbd_tlv(tlvs + w, room - w, 0x4f, &provisioned, 1);
-    w += cbd_tlv(tlvs + w, room - w, 0x50, &provisioned, 1);
+    w += cbd_tlv(tlvs + w, room - w, 0x50, &card_provisioned, 1);
     w += cbd_tlv(tlvs + w, room - w, 0x56, &accepted, 1);
     w += cbd_tlv(tlvs + w, room - w, 0x57, &accepted, 1);
     if (iccid) w += cbd_tlv(tlvs + w, room - w, 0x42, iccid, CBD_ICCID_BYTES);
@@ -287,13 +355,53 @@ static inline uint32_t cbd_activation_state(uint8_t *tlvs, uint32_t room, const 
     return w;
 }
 
-/* After a carrier bundle change CommCenter (QMIBasebandSettingsDriver) pushes the bundle's files: BSP 0xa000, one 1024-byte segment
- * per request, TLV 0x01 {u16 file type, u16 segment, u16 segment count, data}; then SetConfig 0xe00d (TLV 0x10, one byte) for the IMSI
- * switch and multi-PDN settings. Each segment's answer must carry TLV 0x40 ExpectedSegmentInfo, the next segment number (u16): it is
- * compared with the one sendSegmentWithData_sync expects ("Next segment numbers are not matching"), and the last segment ends the file.
- * Unsupported answers made CommCenter leave the configuration uncached, so every boot it pushed, reset the baseband to apply it and
- * pushed again, about every 12 seconds. These files are Apple's Mav16 carrier configuration; this modem has its own, so the bridge
- * takes them as an Apple modem would and drops them, as it drops the images sahara sends. */
+/* Dual-slot BSP Activation indication:
+ * Emit 0x4f (2 -> kProvisioned) once ANY slot's ICCID is known (s0 || s1),
+ * 0x50 (3 -> kProvisioned) once slot 1 ICCID is known, and 0x51 (3 -> kProvisioned)
+ * once slot 2 ICCID is known. Initial 0xb00c with iccid0==iccid1==NULL activates
+ * baseband with both slots at kUnknown; subsequent ICCID updates (including
+ * slot-2-only SIMs) then transition 0 -> kProvisioned while baseband is activated. */
+#define CBD_ACTIVATION_DUAL_TLVS (32u + 8u + 2u * (3u + CBD_ICCID_BYTES + 3u + CBD_IMSI_BYTES))
+static inline uint32_t cbd_activation_state_dual(uint8_t *tlvs, uint32_t room,
+    uint8_t present0, const uint8_t *iccid0, const uint8_t *imsi0,
+    uint8_t present1, const uint8_t *iccid1, const uint8_t *imsi1,
+    uint8_t embedded0
+#ifdef __cplusplus
+    = 0
+#endif
+    , uint8_t embedded1
+#ifdef __cplusplus
+    = 0
+#endif
+    )
+{
+    const uint8_t state = CBD_ACTIVATED, provisioned = CBD_PROVISIONED, card_provisioned = CBD_CARD_PROVISIONED, accepted = CBD_ACCEPTED;
+    const uint8_t allowed = 1u, emb0 = embedded0 ? 1u : 0u, emb1 = embedded1 ? 1u : 0u;
+    const uint8_t s0 = (present0 && iccid0) ? 1u : 0u;
+    const uint8_t s1 = (present1 && iccid1) ? 1u : 0u;
+    const uint8_t any_sim = (s0 || s1) ? 1u : 0u;
+    const uint32_t need = 28u + (any_sim ? 4u : 0u) + (s0 ? 4u : 0u) + (s1 ? 4u : 0u) +
+        (iccid0 ? 3u + CBD_ICCID_BYTES : 0u) + (iccid0 && imsi0 ? 3u + CBD_IMSI_BYTES : 0u) +
+        (iccid1 ? 3u + CBD_ICCID_BYTES : 0u) + (iccid1 && imsi1 ? 3u + CBD_IMSI_BYTES : 0u);
+    if (room < need) return 0;
+    uint32_t w = cbd_tlv(tlvs, room, 0x01, &state, 1);
+    if (any_sim) w += cbd_tlv(tlvs + w, room - w, 0x4f, &provisioned, 1);
+    if (s0) w += cbd_tlv(tlvs + w, room - w, 0x50, &card_provisioned, 1);
+    if (s1) w += cbd_tlv(tlvs + w, room - w, 0x51, &card_provisioned, 1);
+    w += cbd_tlv(tlvs + w, room - w, 0x53, &allowed, 1);
+    w += cbd_tlv(tlvs + w, room - w, 0x54, &allowed, 1);
+    w += cbd_tlv(tlvs + w, room - w, 0x56, &accepted, 1);
+    w += cbd_tlv(tlvs + w, room - w, 0x57, &accepted, 1);
+    w += cbd_tlv(tlvs + w, room - w, 0x58, &emb0, 1);
+    w += cbd_tlv(tlvs + w, room - w, 0x59, &emb1, 1);
+    if (iccid0) w += cbd_tlv(tlvs + w, room - w, 0x42, iccid0, CBD_ICCID_BYTES);
+    if (iccid0 && imsi0) w += cbd_tlv(tlvs + w, room - w, 0x43, imsi0, CBD_IMSI_BYTES);
+    if (iccid1) w += cbd_tlv(tlvs + w, room - w, 0x46, iccid1, CBD_ICCID_BYTES);
+    if (iccid1 && imsi1) w += cbd_tlv(tlvs + w, room - w, 0x47, imsi1, CBD_IMSI_BYTES);
+    return w;
+}
+
+/* Carrier bundle file push (BSP 0xa000 / 0xa001 / 0xe00d) */
 #define CBD_BSP_SEND_FILE 0xa000u
 #define CBD_BSP_SET_CONFIG 0xe00du
 struct cbd_file_segment { uint16_t type, segment, count; uint32_t bytes; };
@@ -306,10 +414,6 @@ static inline int cbd_bsp_file_segment(const uint8_t *sdu, uint32_t n, struct cb
     f->type = cbd_rd16(v); f->segment = cbd_rd16(v + 2); f->count = cbd_rd16(v + 4); f->bytes = len - 6u;
     return f->count && f->segment < f->count;
 }
-/* When a file's last segment is answered CommCenter logs "complete, waiting for indication from baseband" and waits 22 seconds for
- * FileTransferStatus, BSP indication 0xa001 (QMIBasebandSettingsDriver::bootstrap): TLV 0x01 {u8 QMIFileType, the type the segments
- * carried; u8 QMIFileTransferResult, 0 success}, TLV 0x10 SubscriptionID (one byte, 1 for slot one, as the BSP requests carry it).
- * Without it the push times out as failed and the configuration is not cached. */
 #define CBD_BSP_FILE_TRANSFER_STATUS 0xa001u
 static inline uint32_t cbd_bsp_file_done(const struct cbd_file_segment *f, uint8_t *tlvs, uint32_t room)
 {
@@ -319,17 +423,13 @@ static inline uint32_t cbd_bsp_file_done(const struct cbd_file_segment *f, uint8
     w += cbd_tlv(tlvs + w, room - w, 0x10, &subscription, 1);
     return w;
 }
-/* The TLVs of a segment's successful answer: the next segment number. */
 static inline uint32_t cbd_bsp_file_answer(const struct cbd_file_segment *f, uint8_t *tlvs, uint32_t room)
 {
     uint8_t next[2] = { (uint8_t)(f->segment + 1u), (uint8_t)((f->segment + 1u) >> 8) };
     return room >= 5u ? cbd_tlv(tlvs, room, 0x40, next, 2) : 0;
 }
 
-/* Apple's Mav16 firmware adds vendor messages to the standard services, and this modem's firmware answers them QMI_ERR_INVALID_QMI_CMD.
- * Message 0x555b on NAS (frequency reporting mode, TLV 0xb0 of one byte) and on WDS (link statistics, TLVs 0x01 and 0x10 of nine bytes)
- * only configure reports: CommCenter logs "Could not set frequency reporting mode" and ABM "Failed to Setting link stats" when they fail.
- * The bridge accepts both without action, as it takes the carrier files; no reports follow. */
+/* Vendor reporting configuration (0x555b on NAS and WDS) */
 #define CBD_SVC_NAS 0x03u
 #define CBD_VENDOR_REPORTING 0x555bu
 static inline int cbd_vendor_reporting(uint32_t service, const uint8_t *sdu, uint32_t n)
@@ -337,9 +437,7 @@ static inline int cbd_vendor_reporting(uint32_t service, const uint8_t *sdu, uin
     return (service == CBD_SVC_NAS || service == CBD_SVC_WDS) && cbd_sdu_ok(sdu, n) && sdu[0] == 0u && cbd_rd16(sdu + 3) == CBD_VENDOR_REPORTING;
 }
 
-/* BSP 0xb001 (queryActivationStatus): TLV 0x01 ChipInformation {u32 chip id, u32 serial number}. CommCenter puts both in the activation
- * postponement info (kCTPostponementInfoBasebandChipID, ...BasebandSerialNumber) and ABM publishes them; unanswered it logs "Unable to
- * get chip id and serial number" on every query. The bridge answers the same two values BBUpdater already read over BHI and sahara. */
+/* BSP 0xb001 (queryActivationStatus): TLV 0x01 ChipInformation {u32 chip id, u32 serial number}. */
 #define CBD_BSP_CHIP_INFO 0xb001u
 static inline uint32_t cbd_bsp_chip_info(uint32_t chip, uint32_t serial, uint8_t *tlvs, uint32_t room)
 {
@@ -348,8 +446,7 @@ static inline uint32_t cbd_bsp_chip_info(uint32_t chip, uint32_t serial, uint8_t
     return room >= 11u ? cbd_tlv(tlvs, room, 0x01, v, 8) : 0;
 }
 
-/* CommCenter reads EF_ICCID and EF_IMSI itself: UIM Read Transparent (0x20), TLV 0x02 {u16 file id, u8 path length, path}. The answer
- * carries TLV 0x11 {u16 content length, content} (libqmi qmi-service-uim.json). Files are stored as on the card (TS 31.102). */
+/* CommCenter reads EF_ICCID and EF_IMSI itself: UIM Read Transparent (0x20). */
 #define CBD_SVC_UIM 0x0bu
 #define CBD_UIM_READ_TRANSPARENT 0x0020u
 #define CBD_EF_ICCID 0x2fe2u
@@ -361,6 +458,19 @@ static inline uint32_t cbd_uim_read_file(const uint8_t *sdu, uint32_t n)
     const uint8_t *file = cbd_find(sdu, n, 0x02, &len);
     return file && len >= 3u ? cbd_rd16(file) : 0u;
 }
+/* Map UIM Read Transparent TLV 0x01 session_type to zero-based slot (0=slot1, 1=slot2, -1=unknown). */
+static inline int cbd_uim_read_slot(const uint8_t *sdu, uint32_t n)
+{
+    uint32_t len = 0;
+    if (!cbd_sdu_ok(sdu, n) || sdu[0] != 0u || cbd_rd16(sdu + 3) != CBD_UIM_READ_TRANSPARENT) return -1;
+    const uint8_t *sess = cbd_find(sdu, n, 0x01, &len);
+    if (!sess || len < 2u) return -1;
+    switch (sess[0]) {
+    case 0: case 1: case 4: case 6: return 0;
+    case 2: case 3: case 5: case 7: return 1;
+    default: return -1;
+    }
+}
 /* The content of a successful read, at most room bytes: its length, or 0. */
 static inline uint32_t cbd_uim_read_content(const uint8_t *sdu, uint32_t n, uint8_t *out, uint32_t room)
 {
@@ -371,6 +481,47 @@ static inline uint32_t cbd_uim_read_content(const uint8_t *sdu, uint32_t n, uint
     for (uint32_t i = 0; i < len - 2u; i++) out[i] = r[2 + i];
     return len - 2u;
 }
+/* Format agreement only: a board must separately admit its live owner,
+ * current hardware receive geometry and independent WDA readback. */
+static inline int cbd_format_ready(const struct cbd_setup *s)
+{
+    return s && s->step == CBD_DONE && !s->dpm_error && !s->wda_error &&
+        (!(QCOM_BASEBAND_WDA_READBACK || s->verify_readback) || (s->get_verified && !s->get_error)) &&
+        s->dap_index < sizeof cbd_daps / sizeof cbd_daps[0] &&
+        s->llp == CBD_LLP_RAW_IP && s->ul_dap == cbd_daps[s->dap_index] &&
+        s->dl_dap == cbd_daps[s->dap_index];
+}
+
+/* Keep MPSS restart with the board owner and retain the admitted
+ * DPM/WDA geometry behind the existing RX buffers. */
+static inline int cbd_board_request_allowed(uint32_t service, const uint8_t *sdu, uint32_t n)
+{
+    if (!sdu || n < 7u || n > 17376u || !cbd_sdu_ok(sdu, n)) return 0;
+    if (sdu[0] != 0u) return 1;
+    const uint32_t message = cbd_rd16(sdu + 3);
+    if (service == CBD_SVC_DMS && message == CBD_DMS_SET_OPERATING_MODE) {
+        uint32_t bytes = 0;
+        const uint8_t *mode = cbd_find(sdu, n, 1u, &bytes);
+        /* One mandatory u8 TLV. Mode 4 (RESET) would power cycle the real MPSS. */
+        return n == 11u && cbd_rd16(sdu + 5) == 4u && mode && bytes == 1u && *mode != 4u;
+    }
+    if (service == CBD_SVC_DPM && message == CBD_DPM_CLOSE_PORT) return 0;
+    if (service == CBD_SVC_DPM && message == CBD_DPM_OPEN_PORT) {
+        uint8_t expected[80];
+        const uint32_t bytes = cbd_dpm_open(expected, sizeof expected, cbd_rd16(sdu + 1));
+        return bytes && bytes == n && memcmp(sdu, expected, n) == 0;
+    }
+    if (service == CBD_SVC_WDA && message == CBD_WDA_SET_DATA_FORMAT) {
+        uint8_t expected[96];
+        for (uint32_t i = 0; i < sizeof cbd_daps / sizeof cbd_daps[0]; ++i) {
+            const uint32_t bytes = cbd_wda_set(expected, sizeof expected, cbd_rd16(sdu + 1), cbd_daps[i]);
+            if (bytes && bytes == n && memcmp(sdu, expected, n) == 0) return 1;
+        }
+        return 0;
+    }
+    return 1;
+}
+
 /* EF_ICCID keeps each digit pair low nibble first: swap into reading order. */
 static inline int cbd_iccid_from_ef(const uint8_t *ef, uint32_t n, uint8_t out[CBD_ICCID_BYTES])
 {
